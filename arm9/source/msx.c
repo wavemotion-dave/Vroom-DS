@@ -32,10 +32,10 @@
 unsigned char TURBO_BIOS[32*1024];
 unsigned char TURBO_SUB[16*1024];
 unsigned char TURBO_MSXMUSIC[16*1024];
-unsigned char TURBO_KANJI[32*1024];
-unsigned char KANJI_FONT[256*1024];
-unsigned char TURBO_OPENING[16*1024];
-unsigned char TURBO_DOS23[64*1024];
+unsigned char *TURBO_DOS23;   //[64*1024];
+unsigned char *TURBO_KANJI;   //[32*1024];
+unsigned char *TURBO_OPENING; //[16*1024];
+unsigned char *KANJI_FONT;    //[256*1024];
 
 
 // -------------------------------------------------------------
@@ -61,13 +61,14 @@ AY38910 myAY                __attribute__((section(".dtcm")));          // Decla
 YM      myYM                __attribute__((section(".dtcm")));          // Declare new YM module (MSX-MUSIC) for MSX games that use it
 
 // Some Turbo-R Specific handlers... very bare bones!
-u8 last_f4 = 0x00;
-u8 last_port_41 = 0xFF;
-u32 dos22_bank = 0;
-u8 pcm_counter = 0;
-u8 pcm_last_a4 = 0;
-u8 pcm_last_a5 = 0;
-u8 pcm_samples[PCM_SAMPLE_BUFFER_SIZE];
+u8 last_f4              __attribute__((section(".dtcm"))) = 0x00;
+u8 last_port_41         __attribute__((section(".dtcm"))) = 0xFF;
+u32 dos22_bank          __attribute__((section(".dtcm"))) = 0;
+u8 pcm_counter          __attribute__((section(".dtcm"))) = 0;
+u8 pcm_last_a4          __attribute__((section(".dtcm"))) = 0;
+u8 pcm_last_a5          __attribute__((section(".dtcm"))) = 0;
+u8 *pcm_samples         __attribute__((section(".dtcm")));
+
 volatile u16 pcm_sample_read __attribute__((section(".dtcm"))) = 0;
 volatile u16 pcm_sample_write __attribute__((section(".dtcm"))) = 0;
 volatile u8 pcm_sample_delay_frames __attribute__((section(".dtcm"))) = 0;
@@ -87,8 +88,6 @@ u8 FAKE_FMPAC_SIG[] = {
 // --------------------------------------------------------------------------
 // These aren't used very often so we don't need them in fast .dtcm memory
 // --------------------------------------------------------------------------
-u16 msx_init            = 0x4000;
-u16 msx_basic           = 0x0000;
 u8 mirror_ram_bank[4]   = {3,2,1,0}; // For port readback mostly... though not all MSX2 machines report it back.
 
 u8 Unmapped_Memory[0x2000]; // Full of 0xFF values. We point all memory segments here that are not mapped to some other device.
@@ -1547,8 +1546,6 @@ void msx_restore_bios(void)
 // ---------------------------------------------------------
 void msx_reset(void)
 {
-    msx_init = 0x4000;
-    msx_basic = 0x0000;
     last_f4 = 0x00;
     pcm_counter = 0;
     pcm_last_a4 = 0;

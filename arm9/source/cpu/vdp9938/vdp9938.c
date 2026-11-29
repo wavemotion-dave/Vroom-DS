@@ -1547,36 +1547,41 @@ ITCM_CODE uint8_t *RefreshBorder(uint8_t Y)
         if (shift > 0)      for (int i=0;i<shift;i++)  LineScratch[LS_BASE+i] = (i&1) ? borderOdd:borderEven;
         else if (shift < 0) for (int i=0;i<-shift;i++)  LineScratch[LS_BASE+256+shift+i] = (i&1) ? borderOdd:borderEven;
     }
-    else
+    else if (shift)
     {
         if (shift > 0)      memset(LineScratch+LS_BASE, BGColor, shift);
-        else if (shift < 0) memset(LineScratch+LS_BASE+256+shift, BGColor, -shift);
+        else                memset(LineScratch+LS_BASE+256+shift, BGColor, -shift);
     }
 
     return LineScratch + LS_BASE + shift;
 }
 
+#define PACK4_WORD(s) ( \
+    (u32)XPal[(u8)(s)]             | \
+    ((u32)XPal[(u8)((s) >> 8)]  << 8)  | \
+    ((u32)XPal[(u8)((s) >> 16)] << 16) | \
+    ((u32)XPal[(u8)((s) >> 24)] << 24))
+
 ITCM_CODE void CommitLine(u8 Y)
 {
-    // Always exactly 256 bytes, always 4-aligned on both ends (XBuf[drawn_frame_number&1] rows and
-    // LineScratch+LS_BASE are both multiples of 4) -- no shift math here at all.
-    u32 * restrict dst = (u32*)(XBuf[drawn_frame_number&1] + ((u16)Y << 8));
-    const u8 * restrict src = (const u8*)(LineScratch + LS_BASE);
+    u32 * restrict dst =
+        (u32 *)(XBuf[drawn_frame_number & 1] + ((u16)Y << 8));
 
-    for (int i=0; i<8;i++)
+    const u32 * restrict src =
+        (const u32 *)(LineScratch + LS_BASE);
+
+    for (int i = 0; i < 32; i++)
     {
-        *dst++ = (XPal[src[0]]  << 0) | (XPal[src[1]]  << 8) | (XPal[src[2]]  << 16) | (XPal[src[3]]  << 24);
-        *dst++ = (XPal[src[4]]  << 0) | (XPal[src[5]]  << 8) | (XPal[src[6]]  << 16) | (XPal[src[7]]  << 24);
-        *dst++ = (XPal[src[8]]  << 0) | (XPal[src[9]]  << 8) | (XPal[src[10]] << 16) | (XPal[src[11]] << 24);
-        *dst++ = (XPal[src[12]] << 0) | (XPal[src[13]] << 8) | (XPal[src[14]] << 16) | (XPal[src[15]] << 24);
+        u32 s = *src++;
+        *dst++ = PACK4_WORD(s);
 
-        *dst++ = (XPal[src[16]] << 0) | (XPal[src[17]] << 8) | (XPal[src[18]] << 16) | (XPal[src[19]] << 24);
-        *dst++ = (XPal[src[20]] << 0) | (XPal[src[21]] << 8) | (XPal[src[22]] << 16) | (XPal[src[23]] << 24);
-        *dst++ = (XPal[src[24]] << 0) | (XPal[src[25]] << 8) | (XPal[src[26]] << 16) | (XPal[src[27]] << 24);
-        *dst++ = (XPal[src[28]] << 0) | (XPal[src[29]] << 8) | (XPal[src[30]] << 16) | (XPal[src[31]] << 24);
-        src += 32;
+        s = *src++;
+        *dst++ = PACK4_WORD(s);
     }
 }
+
+#undef PACK4_WORD
+
 // ============================================================================
 // V9958 horizontal scroll (R#26/R#27) + left mask (R#25 MSK) for Screens 4 and 5.
 //
@@ -1890,8 +1895,8 @@ ITCM_CODE void RefreshLine5(u8 uY)
         if (!(HAdjust & ~1) && !(VDP[25] & 0x02))
             direct = !Screen5LineHasSprites(uY);
 
-        uint8_t *P;
-        const u16 *lut = nibbleLUT16;
+        const uint8_t * restrict P;
+        const u16 * restrict lut = nibbleLUT16;
 
         if (direct)
         {
@@ -1963,7 +1968,6 @@ ITCM_CODE void RefreshLine5(u8 uY)
         }
         else
         {
-
             // Never a direct line, so this always uses the raw LUT.
             u16 *dst16 = (u16*)P;
 
@@ -1988,7 +1992,7 @@ ITCM_CODE void RefreshLine5(u8 uY)
         if (!direct)
         {
             // P was never moved by the scroll, so sprites land where they always did.
-            ColorSprites(uY, P-32);
+            ColorSprites(uY, (u8*)(P-32));
 
             // Apply any masking if needed
             ApplyLeftMask();
@@ -2742,6 +2746,20 @@ ITCM_CODE void RefreshLine8_HScroll(u8 uY, u8 *P, u32 sourceAddress)
         memset(P, BORDER_COLOR_SCREEN8, 8);
 }
 
+// Faster than memcpy() and inline will force into ITCM
+static inline __attribute__((always_inline)) void copy_ldm_256(void *dst, const void *src)   // 8 x 32 bytes
+{
+    int n = 8;
+    asm volatile(
+        "1: ldmia %1!, {r3-r10}\n\t"
+        "   stmia %0!, {r3-r10}\n\t"
+        "   subs  %2, %2, #1\n\t"
+        "   bne   1b"
+        : "+r"(dst), "+r"(src), "+r"(n)
+        :: "r3","r4","r5","r6","r7","r8","r9","r10","memory","cc");
+}
+
+
 ITCM_CODE void RefreshLine8(u8 uY)
 {
     DEBUG_REFRESH(8);
@@ -2800,7 +2818,7 @@ ITCM_CODE void RefreshLine8(u8 uY)
 
         u32 * restrict dst = (u32 *)(XBuf[drawn_frame_number&1] + ((u16)uY << 8));
         const u8 * restrict src = (const u8 *)(LineScratch + LS_BASE);
-        memcpy(dst, src, 256);
+        copy_ldm_256(dst, src);
     }
 }
 

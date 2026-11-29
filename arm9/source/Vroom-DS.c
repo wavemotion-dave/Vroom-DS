@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdbool.h>
 
 #include "CRC32.h"
 #include "Vroom-DS.h"
@@ -70,10 +71,10 @@ u8 turbo_r_mode         __attribute__((section(".dtcm"))) = 0;
 // pointers that can break down the Z80 memory into 8k chunks.
 // -------------------------------------------------------------------------------------------
 
-u8 *ROM_Memory;                         // ROM Carts up to 1MB/4MB (that's pretty huge in the Z80 world!)
+u8 *ROM_Memory;                         // ROM Carts up to 4MB (that's pretty huge in the Z80 world!)
 u8 *DISK_Memory;                        // Disk Memory will be 720K to support DSDD disks
 u8 *DISK_Memory1;                       // Disk Memory will be 720K to support DSDD disks
-u8 *RAM_Memory;                         // RAM is 1024K for the TURBO-R
+u8 *RAM_Memory;                         // RAM is 2048K for the TURBO-R
 u8 SRAM_Memory[0x2000] ALIGN(32) = {0}; // To hold our PAC-SRAM 8K of persisted memory
 
 u8 io_show_status = 0;     // Used to indicate a disk activity icons
@@ -305,10 +306,10 @@ __attribute__((noinline)) mm_word ClickRemoval(mm_word len, mm_addr dest)
     return len;
 }
 
-s16 mixer[buffer_size];
-
 void handle_scc_sound(mm_word len, mm_addr dest)
 {
+    s16 mixer[buffer_size]; // Large... but we have the stack space
+    
     // ---------------------------------------------------------------------
     // For any large steps we want to smooth this out so that we don't hear
     // the AY produce any sharp pops or clicks... this helps but costs CPU.
@@ -2324,6 +2325,132 @@ void ShowWarning(u8 type)
 
 }
 
+// --------------------------------------------------------------------------------
+// The DSi has New WRAM (NWRAM) that we can allocate as 512K of semi-fast work RAM. 
+// It's not as fast as a cache hit, but it's massively faster than a cache miss.
+// --------------------------------------------------------------------------------
+#define BANK_RAM_SIZE     (512 * 1024)
+
+#define NWRAM_BASE        0x03000000u
+#define NWRAM_SLOT_SIZE   0x8000u          /* 32K per B/C slot   */
+#define NWRAM_HALF_SIZE   0x40000u         /* 256K = B or C      */
+
+/* Prefixed so they can't clash with whatever libnds defines */
+#define NW_MBK_B_SLOTS    ((vu8 *)0x04004044)  /* MBK2/3: B0..B7 */
+#define NW_MBK_C_SLOTS    ((vu8 *)0x0400404C)  /* MBK4/5: C0..C7 */
+#define NW_MBK6_A_RANGE   (*(vu32 *)0x04004054)
+#define NW_MBK7_B_RANGE   (*(vu32 *)0x04004058)
+#define NW_MBK8_C_RANGE   (*(vu32 *)0x0400405C)
+#define NW_MBK9_WRPROT    (*(vu32 *)0x04004060) /* read-only on ARM9 */
+
+/* Slot byte: bit7 enable, bits2-4 offset, bits0-1 master (0 = ARM9) */
+#define NW_SLOT(offset)   (0x80u | ((offset) << 2))
+
+/* Range reg: start (bits 3-11) / image size (12-13) / end (19-28), 32K units */
+static inline u32 nwRange256K(u32 base)
+{
+    u32 start = (base - NWRAM_BASE) / NWRAM_SLOT_SIZE;
+    u32 end   = start + NWRAM_HALF_SIZE / NWRAM_SLOT_SIZE;
+    return (start << 3) | (3u << 12) | (end << 19);   /* 3 = 256K, slots 0-7 */
+}
+
+/* NWRAM-A has the highest priority; if its ARM9 range overlaps our window it
+   would shadow (or zero-fill) part of it, so don't use that window. */
+static bool nwAOverlaps(u32 base, u32 size)
+{
+    u32 v      = NW_MBK6_A_RANGE;
+    u32 aStart = NWRAM_BASE + (((v >> 4)  & 0x0FF) << 16);
+    u32 aEnd   = NWRAM_BASE + (((v >> 20) & 0x1FF) << 16);
+    return aStart < base + size && aEnd > base;
+}
+
+/* 16 banks x 32K: write a unique signature at the first and last word of each
+   bank, push it to RAM, drop the cache lines, and read it back. Going through
+   memory matters: otherwise the data cache would happily "verify" unmapped RAM. */
+static bool nwVerify(u32 base)
+{
+    const u32 banks = BANK_RAM_SIZE / NWRAM_SLOT_SIZE;
+    const u32 words = NWRAM_SLOT_SIZE / 4;
+    vu32 *p = (vu32 *)base;
+
+    for (u32 i = 0; i < banks; i++) {
+        u32 sig = 0xA5000000u | (i * 0x010101u);
+        p[i * words]             = sig;
+        p[i * words + words - 1] = ~sig;
+    }
+    for (u32 i = 0; i < banks; i++) {
+        DC_FlushRange((void *)&p[i * words], 4);
+        DC_FlushRange((void *)&p[i * words + words - 1], 4);
+        DC_InvalidateRange((void *)&p[i * words], 4);
+        DC_InvalidateRange((void *)&p[i * words + words - 1], 4);
+    }
+    for (u32 i = 0; i < banks; i++) {
+        u32 sig = 0xA5000000u | (i * 0x010101u);
+        if (p[i * words]             != sig)  return false;
+        if (p[i * words + words - 1] != ~sig) return false;
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Use NWRAM banks B (256K) and C (256K) to get our required 512K of memory...
+// ----------------------------------------------------------------------------
+static void *nwramMap512K(void)
+{
+    if (!isDSiMode()) return NULL;
+
+    /* MBK9 bits 8-15 = B slots, 16-23 = C slots (1 = ARM9 can't write them) */
+    if (NW_MBK9_WRPROT & 0x00FFFF00u) return NULL;
+
+    u8  savedB[8], savedC[8];
+    u32 savedBr = NW_MBK7_B_RANGE, savedCr = NW_MBK8_C_RANGE;
+    for (int i = 0; i < 8; i++) { savedB[i] = NW_MBK_B_SLOTS[i]; savedC[i] = NW_MBK_C_SLOTS[i]; }
+
+    for (u32 base = NWRAM_BASE; base + BANK_RAM_SIZE <= 0x04000000u; base += BANK_RAM_SIZE) {
+        if (nwAOverlaps(base, BANK_RAM_SIZE)) continue;
+
+        /* 1. assign all 16 physical banks to ARM9, bank i -> offset i */
+        for (int i = 0; i < 8; i++) {
+            NW_MBK_B_SLOTS[i] = NW_SLOT(i);
+            NW_MBK_C_SLOTS[i] = NW_SLOT(i);
+        }
+        /* 2. map B at base, C directly after it */
+        NW_MBK7_B_RANGE = nwRange256K(base);
+        NW_MBK8_C_RANGE = nwRange256K(base + NWRAM_HALF_SIZE);
+
+        /* Did the slot writes stick? (locked registers silently ignore them) */
+        bool ok = true;
+        for (int i = 0; i < 8; i++)
+            if (NW_MBK_B_SLOTS[i] != NW_SLOT(i) || NW_MBK_C_SLOTS[i] != NW_SLOT(i)) ok = false;
+
+        if (ok && nwVerify(base)) {
+            DC_InvalidateRange((void *)base, BANK_RAM_SIZE); /* drop stale lines */
+            return (void *)base;
+        }
+    }
+
+    /* Nothing worked: put everything back the way we found it */
+    for (int i = 0; i < 8; i++) { NW_MBK_B_SLOTS[i] = savedB[i]; NW_MBK_C_SLOTS[i] = savedC[i]; }
+    NW_MBK7_B_RANGE = savedBr;
+    NW_MBK8_C_RANGE = savedCr;
+    return NULL;
+}
+
+/* Returns a 512K block. *isNwram tells you whether to free() it (only if false). */
+void *WRAM_Allocate(bool *isNwram)
+{
+    static void *cached = NULL;
+    static bool  cachedNwram = false;
+
+    if (!cached) {
+        cached = nwramMap512K();
+        cachedNwram = (cached != NULL);
+        if (!cached) cached = malloc(BANK_RAM_SIZE);
+    }
+    if (isNwram) *isNwram = cachedNwram;
+    return cached;
+}
+
 /*********************************************************************************
  * Program entry point - check if an argument has been passed in probably from TWL++
  ********************************************************************************/
@@ -2348,6 +2475,21 @@ int main(int argc, char **argv)
         RAM_Memory    = malloc(RAM_SIZE_KB      * 1024);
         DISK_Memory   = malloc(MAX_DISK_SIZE_KB * 1024);
         DISK_Memory1  = malloc(MAX_DISK_SIZE_KB * 1024);
+
+        // ---------------------------------------------------------------------------------------------------
+        // We have 512K of semi-fast WRAM available and we put in some of the lesser used BIOS code in there.
+        // Why the lesser used code? Because it's NOT as fast as a cache hit (which is fairly common when
+        // executing emulated code) and by keeping this not-too-frequent BIOS code in WRAM, it helps prevent
+        // cache misses and keeps more of our common "hot" emulated instructions in the caches...
+        // ---------------------------------------------------------------------------------------------------
+        u8 *WRAM_ptr = WRAM_Allocate(NULL);
+        
+        TURBO_DOS23   = WRAM_ptr + (0   * 1024);
+        TURBO_KANJI   = WRAM_ptr + (64  * 1024);
+        TURBO_OPENING = WRAM_ptr + (96  * 1024);
+        pcm_samples   = WRAM_ptr + (112 * 1024);
+        KANJI_FONT    = WRAM_ptr + (256 * 1024);
+
 
         //Component             Offset      Size    End
         //====================  ========    =====   =========

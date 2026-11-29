@@ -95,7 +95,7 @@ struct __attribute__((__packed__)) Config_t
 #define PCM_SAMPLE_SILENCE_FRAMES 20
 extern u8 pcm_last_a4;
 extern u8 pcm_last_a5;
-extern u8 pcm_samples[PCM_SAMPLE_BUFFER_SIZE];
+extern u8 *pcm_samples;
 extern volatile u16 pcm_sample_read;
 extern volatile u16 pcm_sample_write;
 extern volatile u8 pcm_sample_delay_frames;
@@ -138,8 +138,6 @@ extern u8 special_memory_access;                // 0x00 if no special access, ot
 
 extern u8 last_special_key;
 extern u8 last_special_key_dampen;
-extern u16 msx_init;
-extern u16 msx_basic;
 extern u8 skip_render;
 extern u16 timingFrames;
 extern s8 temp_offset;
@@ -173,9 +171,9 @@ extern u8 zanac_glitch_patch;
 
 #define MAX_GUESS_MAPPER 8   // The highest guess we can guess when examining ROM data
 
-#define    MAX_CART_SIZE_KB     4096    // 4MB Cart
-#define    MAX_DISK_SIZE_KB     720     // Standard DSDD disk is 720K
-#define    RAM_SIZE_KB          2048    // 2MB RAM
+#define MAX_CART_SIZE_KB     4096    // 4MB Cart
+#define MAX_DISK_SIZE_KB     720     // Standard DSDD disk is 720K
+#define RAM_SIZE_KB          2048    // 2MB RAM
 
 extern u8 *ROM_Memory;
 extern u8 *DISK_Memory;
@@ -187,10 +185,10 @@ extern u8 SRAM_Memory[0x2000];
 extern u8 TURBO_BIOS[32*1024];
 extern u8 TURBO_SUB[16*1024];
 extern u8 TURBO_MSXMUSIC[16*1024];
-extern u8 TURBO_KANJI[32*1024];
-extern u8 TURBO_OPENING[16*1024];
-extern u8 KANJI_FONT[256*1024];
-extern u8 TURBO_DOS23[64*1024];
+extern u8 *TURBO_KANJI;     //[32*1024];
+extern u8 *TURBO_OPENING;   //[16*1024];
+extern u8 *KANJI_FONT;      //[256*1024];
+extern u8 *TURBO_DOS23;     //[64*1024];
 extern void msx_set_turbo_dos2_bank(u8 bank);
 
 #define ASCII16X_CFI_SIZE                 0x90

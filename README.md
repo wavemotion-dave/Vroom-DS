@@ -86,6 +86,11 @@ Known Issues :
 
 Version History :
 -----------------------
+Version 1.1a - 29-Nov-2026 by wavemotion-dave
+* Using DSi WRAM (512K) to offload some of the less-frequently used System routines - freeing up better caching for hotspots.
+* Improved memory copy on Screen 8 for 1-2 frames of additional performance.
+* Other minor cleanups as time permitted.
+
 Version 1.1 - 25-Nov-2026 by wavemotion-dave
 * Fixed the Toshiba FDC handling (mirror on page 2!). All games now use the Turbo-R FDC handling - gone is the old WD disk controller and older DOS 2.2 hacks. This fixes a wide number of issues - near as I can tell, all Turbo-R games will now load and run.
 
